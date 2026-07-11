@@ -316,6 +316,20 @@ function tick_label(v::Float64, step::Float64)
     return Printf.format(Printf.Format("%." * string(tick_decimals(step)) * "f"), v)
 end
 
+"Tick positions and labels for one axis, honoring its scale."
+function _axis_ticks(scale::Symbol, lo::Float64, hi::Float64, n::Integer)
+    if scale === :log10
+        t = _log_ticks(lo, hi)
+        t !== nothing && return t, [_gfmt(v) for v in t]
+    end
+    step, ticks = nice_ticks(lo, hi, n)
+    return ticks, [tick_label(v, step) for v in ticks]
+end
+
+# ---------------------------------------------------------------------------
+# Figure and user-facing API
+# ---------------------------------------------------------------------------
+
 struct Series
     x::Vector{Float64}
     y::Vector{Float64}
@@ -336,11 +350,15 @@ Base.@kwdef mutable struct Figure
     ylabel::String = ""
     xlims::Union{Nothing,Tuple{Float64,Float64}} = nothing
     ylims::Union{Nothing,Tuple{Float64,Float64}} = nothing
+    xscale::Symbol = :linear
+    yscale::Symbol = :linear
     grid::Bool = true
     legend::Bool = true
     fontscale::Int = 2
     background::RGBf = WHITE
 end
+
+include("logscale.jl")
 
 function plot!(fig::Figure, x::AbstractVector, y::AbstractVector;
                kind::Symbol=:line, color=nothing, lw::Real=1.5,
@@ -397,23 +415,25 @@ ylims!(fig::Figure, lo::Real, hi::Real) = (fig.ylims = (Float64(lo), Float64(hi)
 grid!(fig::Figure, on::Bool=true)   = (fig.grid = on; fig)
 legend!(fig::Figure, on::Bool=true) = (fig.legend = on; fig)
 
-function _data_extents(series::Vector{Series})
+function _data_extents(series::Vector{Series}, xlog::Bool, ylog::Bool)
     xmn, xmx, ymn, ymx = Inf, -Inf, Inf, -Inf
+    okx(v) = isfinite(v) && (!xlog || v > 0)
+    oky(v) = isfinite(v) && (!ylog || v > 0)
     for s in series
         if s.kind === :hline
             for v in s.y
-                isfinite(v) || continue
+                oky(v) || continue
                 ymn = min(ymn, v); ymx = max(ymx, v)
             end
         elseif s.kind === :vline
             for v in s.x
-                isfinite(v) || continue
+                okx(v) || continue
                 xmn = min(xmn, v); xmx = max(xmx, v)
             end
         else
             for i in eachindex(s.x)
                 xv, yv = s.x[i], s.y[i]
-                (isfinite(xv) && isfinite(yv)) || continue
+                (okx(xv) && oky(yv)) || continue
                 xmn = min(xmn, xv); xmx = max(xmx, xv)
                 ymn = min(ymn, yv); ymx = max(ymx, yv)
             end
@@ -422,8 +442,21 @@ function _data_extents(series::Vector{Series})
     return xmn, xmx, ymn, ymx
 end
 
-function _axis_range(dlo::Float64, dhi::Float64,
+function _axis_range(scale::Symbol, dlo::Float64, dhi::Float64,
                      user::Union{Nothing,Tuple{Float64,Float64}})
+    if scale === :log10
+        if user !== nothing
+            lo, hi = minmax(user[1], user[2])
+            lo > 0 || throw(ArgumentError(
+                "limits on a log-scale axis must be positive (got $lo)"))
+            lo == hi && return (lo / 2, hi * 2)
+            return (lo, hi)
+        end
+        (isfinite(dlo) && isfinite(dhi) && dlo > 0) || return (0.1, 10.0)
+        dlo == dhi && return (dlo / 10, dhi * 10)
+        r = (dhi / dlo)^0.04
+        return (dlo / r, dhi * r)
+    end
     if user !== nothing
         lo, hi = minmax(user[1], user[2])
         lo == hi && return (lo - 0.5, hi + 0.5)
@@ -445,17 +478,18 @@ function _layout(fig::Figure)
     ch = GLYPH_H * fs               # character height in pixels
     pad, ticklen = 4, 5
 
-    dxmn, dxmx, dymn, dymx = _data_extents(fig.series)
-    xlo, xhi = _axis_range(dxmn, dxmx, fig.xlims)
-    ylo, yhi = _axis_range(dymn, dymx, fig.ylims)
+    # axis ranges and ticks (y first: its labels set the left margin)
+    dxmn, dxmx, dymn, dymx = _data_extents(fig.series,
+        fig.xscale === :log10, fig.yscale === :log10)
+    xlo, xhi = _axis_range(fig.xscale, dxmn, dxmx, fig.xlims)
+    ylo, yhi = _axis_range(fig.yscale, dymn, dymx, fig.ylims)
 
     top    = isempty(fig.title) ? 12 : GLYPH_H * ts + 14
     bottom = ticklen + pad + ch + (isempty(fig.xlabel) ? 0 : pad + ch) + 4
     right  = 12
 
     ny = clamp((H - top - bottom) ÷ 70, 3, 9)
-    ystep, yticks = nice_ticks(ylo, yhi, ny)
-    ylabels = [tick_label(v, ystep) for v in yticks]
+    yticks, ylabels = _axis_ticks(fig.yscale, ylo, yhi, ny)
     maxyw = isempty(ylabels) ? 0 : maximum(text_width(l, fs) for l in ylabels)
     left = pad + (isempty(fig.ylabel) ? 0 : ch + pad) + maxyw + pad + ticklen + 2
 
@@ -464,13 +498,15 @@ function _layout(fig::Figure)
         error("figure too small for its decorations ($(W)x$(H))")
 
     nx = clamp(plotw ÷ 90, 3, 10)
-    xstep, xticks = nice_ticks(xlo, xhi, nx)
-    xlabels = [tick_label(v, xstep) for v in xticks]
+    xticks, xlabels = _axis_ticks(fig.xscale, xlo, xhi, nx)
 
     x2, y2 = left + plotw, top + ploth
-    sx, sy = plotw / (xhi - xlo), ploth / (yhi - ylo)
-    tx = v -> left + (v - xlo) * sx
-    ty = v -> top + ploth - (v - ylo) * sy
+    xs, ys = fig.xscale, fig.yscale
+    Lxlo, Lxhi = _fwd(xs, xlo), _fwd(xs, xhi)
+    Lylo, Lyhi = _fwd(ys, ylo), _fwd(ys, yhi)
+    sx, sy = plotw / (Lxhi - Lxlo), ploth / (Lyhi - Lylo)
+    tx = v -> left + (_fwd(xs, v) - Lxlo) * sx
+    ty = v -> top + ploth - (_fwd(ys, v) - Lylo) * sy
 
     return (W=W, H=H, fs=fs, ts=ts, ch=ch, pad=pad, ticklen=ticklen,
             left=left, top=top, x2=x2, y2=y2, plotw=plotw, ploth=ploth,
@@ -506,29 +542,31 @@ function rasterize(fig::Figure)
         if s.kind === :line
             phase = 0.0   # dash phase flows along the whole polyline
             for i in 1:length(s.x)-1
-                (isfinite(s.x[i]) && isfinite(s.y[i]) &&
-                 isfinite(s.x[i+1]) && isfinite(s.y[i+1])) || continue
-                phase = _styled_line!(cv, tx(s.x[i]), ty(s.y[i]),
-                                      tx(s.x[i+1]), ty(s.y[i+1]), s.color;
+                ax, ay = tx(s.x[i]), ty(s.y[i])
+                bx, by = tx(s.x[i+1]), ty(s.y[i+1])
+                (isfinite(ax) && isfinite(ay) &&
+                 isfinite(bx) && isfinite(by)) || continue
+                phase = _styled_line!(cv, ax, ay, bx, by, s.color;
                                       lw=s.lw, linestyle=s.linestyle,
                                       phase=phase)
             end
         elseif s.kind === :scatter
             for i in eachindex(s.x)
-                (isfinite(s.x[i]) && isfinite(s.y[i])) || continue
-                draw_disc!(cv, tx(s.x[i]), ty(s.y[i]), s.markersize, s.color)
+                cx, cy = tx(s.x[i]), ty(s.y[i])
+                (isfinite(cx) && isfinite(cy)) || continue
+                draw_disc!(cv, cx, cy, s.markersize, s.color)
             end
         elseif s.kind === :hline
             for v in s.y
-                isfinite(v) || continue
                 g = ty(v)
+                isfinite(g) || continue
                 _styled_line!(cv, left + 1, g, x2 - 1, g, s.color;
                               lw=s.lw, linestyle=s.linestyle)
             end
         else # :vline
             for v in s.x
-                isfinite(v) || continue
                 g = tx(v)
+                isfinite(g) || continue
                 _styled_line!(cv, g, top + 1, g, y2 - 1, s.color;
                               lw=s.lw, linestyle=s.linestyle)
             end

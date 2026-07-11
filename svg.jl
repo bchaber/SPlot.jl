@@ -25,6 +25,23 @@ function _svg_line(io::IO, x1::Real, y1::Real, x2::Real, y2::Real, col::RGBf;
             "\" stroke-linecap=\"round\"", _svg_dash(style, lw), "/>")
 end
 
+function _svg_tick_text(io::IO, scale::Symbol, v::Float64, lab::AbstractString,
+                        x::Real, y::Real; size::Real, anchor::Symbol=:start)
+    if scale === :log10 && v > 0
+        k = round(Int, log10(v))
+        if isapprox(v, exp10(k); rtol=1e-9)
+            a = anchor === :middle ? "middle" : anchor === :end ? "end" : "start"
+            println(io, "<text x=\"", _n(x), "\" y=\"", _n(y),
+                    "\" font-family=\"DejaVu Sans Mono, Menlo, Consolas, monospace\"",
+                    " font-size=\"", _n(size), "\" fill=\"", _svg_hex(FRAME_COLOR),
+                    "\" text-anchor=\"", a, "\">10<tspan dy=\"", _n(-0.45 * size),
+                    "\" font-size=\"", _n(0.7 * size), "\">", k, "</tspan></text>")
+            return
+        end
+    end
+    _svg_text(io, lab, x, y; size=size, anchor=anchor)
+end
+
 function _svg_text(io::IO, s::AbstractString, x::Real, y::Real;
                    size::Real, color::RGBf=FRAME_COLOR,
                    anchor::Symbol=:start, rotate::Bool=false)
@@ -80,9 +97,10 @@ function vectorize(fig::Figure, io::IO)
                     _svg_dash(s.linestyle, s.lw), "/>")
                 empty!(pts)
             end
-            for i in eachindex(s.x)          # NaN/Inf splits the polyline
-                if isfinite(s.x[i]) && isfinite(s.y[i])
-                    push!(pts, string(_n(tx(s.x[i])), ",", _n(ty(s.y[i]))))
+            for i in eachindex(s.x)          # non-drawable point splits the polyline
+                px, py = tx(s.x[i]), ty(s.y[i])
+                if isfinite(px) && isfinite(py)
+                    push!(pts, string(_n(px), ",", _n(py)))
                 else
                     flush_run()
                 end
@@ -90,22 +108,23 @@ function vectorize(fig::Figure, io::IO)
             flush_run()
         elseif s.kind === :scatter
             for i in eachindex(s.x)
-                (isfinite(s.x[i]) && isfinite(s.y[i])) || continue
-                println(io, "<circle cx=\"", _n(tx(s.x[i])), "\" cy=\"",
-                        _n(ty(s.y[i])), "\" r=\"", _n(s.markersize),
+                px, py = tx(s.x[i]), ty(s.y[i])
+                (isfinite(px) && isfinite(py)) || continue
+                println(io, "<circle cx=\"", _n(px), "\" cy=\"",
+                        _n(py), "\" r=\"", _n(s.markersize),
                         "\" fill=\"", _svg_hex(s.color), "\"/>")
             end
         elseif s.kind === :hline
             for v in s.y
-                isfinite(v) || continue
                 g = ty(v)
+                isfinite(g) || continue
                 _svg_line(io, left + 1, g, x2 - 1, g, s.color;
                           lw=s.lw, style=s.linestyle)
             end
         else # :vline
             for v in s.x
-                isfinite(v) || continue
                 g = tx(v)
+                isfinite(g) || continue
                 _svg_line(io, g, top + 1, g, y2 - 1, s.color;
                           lw=s.lw, style=s.linestyle)
             end
@@ -122,14 +141,18 @@ function vectorize(fig::Figure, io::IO)
         _svg_line(io, g, y2, g, y2 + ticklen, FRAME_COLOR)
         w = text_width(lab, fs)
         gx = clamp(g, 2 + w / 2, L.W - 2 - w / 2)   # keep label on the canvas
-        _svg_text(io, lab, gx, y2 + ticklen + pad + 0.7 * FS;
-                  size=FS, anchor=:middle)
+        # _svg_text(io, lab, gx, y2 + ticklen + pad + 0.7 * FS;
+        #           size=FS, anchor=:middle)
+        _svg_tick_text(io, fig.xscale, t, lab, gx, y2 + ticklen + pad + 0.7 * FS;
+                       size=FS, anchor=:middle)
     end
     for (t, lab) in zip(L.yticks, L.ylabels)
         g = round(ty(t))
         _svg_line(io, left - ticklen, g, left, g, FRAME_COLOR)
-        _svg_text(io, lab, left - ticklen - pad, g + 0.35 * FS;
-                  size=FS, anchor=:end)
+        # _svg_text(io, lab, left - ticklen - pad, g + 0.35 * FS;
+        #           size=FS, anchor=:end)
+        _svg_tick_text(io, fig.yscale, t, lab, left - ticklen - pad, g + 0.35 * FS;
+                       size=FS, anchor=:end)
     end
     isempty(fig.title) || _svg_text(io, fig.title, left + plotw / 2,
         max(2, (top - GLYPH_H * ts) ÷ 2) + 0.7 * TS; size=TS, anchor=:middle)
