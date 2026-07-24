@@ -1,4 +1,4 @@
-module MiniPlot
+module SPlot
 using  Printf
 using  Base64
 export Figure
@@ -630,4 +630,4 @@ function savefig(fig::Figure, path::AbstractString)
     endswith(lp, ".svg") && return save_svg(fig, path)
     throw(ArgumentError("unsupported extension (use .ppm or .svg): \"$path\""))
 end
-end # module MiniPlot
+end
